@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-session-delete",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Adds a real, permanent session delete action to the DSH web sidebar.",
   "type": "module",
   "main": "index.js",
@@ -15,6 +15,7 @@
     "cordis.patch.yml",
     "README.md",
     "README.zh.md",
+    "README.fr.md",
     "LICENSE",
     "assets"
   ],
@@ -29,12 +30,12 @@
       "platform": "web"
     },
     "compatibility": {
-      "dsh": ">=0.2.1-rc.1 <0.3.0-0"
+      "dsh": "0.3.0-rc.1"
     }
   },
   "engines": {
     "node": ">=20",
-    "dsh": ">=0.2.1-rc.1 <0.3.0-0"
+    "dsh": "0.3.0-rc.1"
   },
   "devDependencies": {
     "esbuild": "^0.25.0"

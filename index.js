@@ -11,9 +11,8 @@
  * fence and browser-cookie authentication apply unchanged (the NPM vhost
  * rewrites Origin for `/api/` only).
  */
-import { rm, stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { join, sep } from 'node:path'
+import { realpath, rm, stat } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, relative, sep } from 'node:path'
 
 export const name = 'session-delete'
 export const inject = ['connection', 'sessions', 'sessionPersistence', 'workspaceRegistry']
@@ -27,44 +26,24 @@ const ROUTE = '/api/dsh/session-delete'
  */
 const REBUILD_DELAY_MS = 300
 
-/** Encode one path segment exactly as the JSONL persistence backend does. */
-function encodeSegment(raw) {
-  if (raw === '.') return '~002E'
-  if (raw === '..') return '~002E~002E'
-  let out = ''
-  for (let i = 0; i < raw.length; i++) {
-    const code = raw.charCodeAt(i)
-    const ch = String.fromCharCode(code)
-    if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) out += ch
-    else out += '~' + code.toString(16).toUpperCase().padStart(4, '0')
+async function verifiedLogDirectory(persistence, location, sessionId) {
+  if (location?.kind !== 'jsonl' || typeof location.path !== 'string' ||
+      !isAbsolute(location.path) || typeof persistence.root !== 'string') {
+    return undefined
   }
-  return out
-}
-
-/** Readable project directory key; mirrors the backend's projectKey(). */
-function projectKey(cwd) {
-  let readable = ''
-  let separatorRun = false
-  for (let i = 0; i < cwd.length; i++) {
-    const code = cwd.charCodeAt(i)
-    const ch = String.fromCharCode(code)
-    if (ch === '/' || ch === '\\' || ch === ':') {
-      if (!separatorRun) readable += '-'
-      separatorRun = true
-    } else if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) {
-      readable += ch
-      separatorRun = false
-    } else {
-      readable += '~' + code.toString(16).toUpperCase().padStart(4, '0')
-      separatorRun = false
-    }
+  const directory = dirname(location.path)
+  const [root, actualDirectory, actualLog] = await Promise.all([
+    realpath(persistence.root),
+    realpath(directory),
+    realpath(location.path),
+  ])
+  const relativeDirectory = relative(root, actualDirectory)
+  const segments = relativeDirectory.split(sep)
+  if (isAbsolute(relativeDirectory) || segments.length !== 2 || segments[0] === '..' ||
+      basename(actualDirectory) !== sessionId || dirname(actualLog) !== actualDirectory) {
+    return undefined
   }
-  return `--${(readable.replace(/^-+/, '') || 'root').slice(0, 251)}--`
-}
-
-function sessionsRoot() {
-  const home = process.env.DSH_HOME || join(homedir(), '.dsh')
-  return join(home, 'sessions')
+  return actualDirectory
 }
 
 /** Yield one macrotask so a pending writer `close()` can finish its drain. */
@@ -78,6 +57,7 @@ function messageOf(error) {
 
 export function apply(ctx) {
   let rebuildTimer = null
+  const deleting = new Set()
 
   async function rebuildHeaderIndex() {
     try {
@@ -109,7 +89,7 @@ export function apply(ctx) {
   async function removeLogDir(dir) {
     let logMissing = false
     try {
-      await rm(dir, { recursive: true, force: false })
+      await rm(dir, { recursive: true, force: false, maxRetries: 5, retryDelay: 100 })
     } catch (error) {
       if (error instanceof Error && 'code' in error && error.code === 'ENOENT') logMissing = true
       else throw error
@@ -121,7 +101,7 @@ export function apply(ctx) {
     )
     if (revived) {
       ctx.logger.warn(`session-delete: log directory reappeared after removal: ${dir}`)
-      await rm(dir, { recursive: true, force: true })
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     }
     return logMissing
   }
@@ -137,11 +117,31 @@ export function apply(ctx) {
     if (typeof sessionId !== 'string' || !/^session-[A-Za-z0-9._-]+$/.test(sessionId)) {
       return Response.json({ error: 'invalid sessionId' }, { status: 400 })
     }
+    if (deleting.has(sessionId)) {
+      return Response.json({ error: 'session deletion is already in progress' }, { status: 409 })
+    }
+    deleting.add(sessionId)
+    try {
+      return await deleteStoredSession(sessionId)
+    } finally {
+      deleting.delete(sessionId)
+    }
+  }
 
-    // Header is the only source of `cwd`, and deleting without it would leave
-    // the log directory orphaned, so refuse rather than guess.
-    const snapshot = await ctx.sessionPersistence.stat(sessionId)
+  async function deleteStoredSession(sessionId) {
+    const persistence = ctx.sessionPersistence
+    let snapshot = await persistence.stat(sessionId)
     if (snapshot === undefined) return Response.json({ error: 'session not found' }, { status: 404 })
+
+    // An open Session may have a header but no on-disk artifact until flushed.
+    if (snapshot.location === undefined) {
+      await persistence.flush()
+      snapshot = await persistence.stat(sessionId)
+    }
+    const dir = await verifiedLogDirectory(persistence, snapshot?.location, sessionId)
+    if (dir === undefined) {
+      return Response.json({ error: 'could not verify the JSONL session directory' }, { status: 409 })
+    }
     const cwd = snapshot.header.cwd
 
     const live = ctx.sessions.get(sessionId)
@@ -151,19 +151,15 @@ export function apply(ctx) {
     //    below makes the backend call `writer.close()`, which drains
     //    asynchronously and would recreate the directory we are about to
     //    remove; flushing first leaves that close with nothing to write.
-    if (typeof ctx.sessionPersistence.flush === 'function') {
-      try {
-        await ctx.sessionPersistence.flush()
-      } catch (error) {
-        ctx.logger.warn(`session-delete: flush before deleting "${sessionId}" failed: ${messageOf(error)}`)
-      }
-    }
+    if (wasLive) await ctx.sessions.flush(live)
 
     // 1. Detach a live session first: this closes its write handle and emits
     //    `session/disposed`, which the projection cache and search index follow.
     if (live !== undefined) {
       const entry = ctx.sessions.liveEntryFor(live)
-      if (entry !== undefined) ctx.sessions.detachEntered(entry)
+      ctx.sessions.detachEntered(entry)
+      // JSONL starts closing its writer in the session/disposed listener.
+      await persistence.tracker?.closeCompletion(sessionId)
     }
 
     // 2. Unaccount it from the workspace record and the global sets.
@@ -186,15 +182,7 @@ export function apply(ctx) {
       }
     }
 
-    // 3. Remove the stored log directory, bounded to the sessions root.
-    const root = sessionsRoot()
-    const dir = cwd === undefined
-      ? join(root, '_no-cwd', encodeSegment(sessionId))
-      : join(root, projectKey(cwd), encodeSegment(sessionId))
-    if (!dir.startsWith(root + sep)) {
-      ctx.logger.warn(`session-delete: refused path outside sessions root: ${dir}`)
-      return Response.json({ error: 'refused path outside sessions root' }, { status: 400 })
-    }
+    // 3. Remove the directory reported by the JSONL backend.
     const logMissing = await removeLogDir(dir)
 
     // 4. Rebuild the header index so `sessionKnown`/workspace rows stop
