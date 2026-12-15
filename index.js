@@ -3,9 +3,9 @@
  *
  * The shipped session controller only archives; there is no delete method on
  * the persistence service either. This host plugin owns the missing lifecycle:
- * drain and detach a live session (emitting `session/disposed` so the
- * projection cache and search index react), unaccount it from its workspace,
- * then remove its on-disk log directory.
+ * drain and detach a live session, unaccount it from its workspace, remove its
+ * on-disk log directory, and purge any stale projection-cache and search-index
+ * entries.
  *
  * Transport: an exact Fetch route under `/api/` so the shipped Host/Origin
  * fence and browser-cookie authentication apply unchanged (the NPM vhost
@@ -13,7 +13,7 @@
  */
 import { rm, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join, sep } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 
 export const name = 'session-delete'
 export const inject = ['connection', 'sessions', 'sessionPersistence', 'workspaceRegistry']
@@ -65,6 +65,26 @@ function projectKey(cwd) {
 function sessionsRoot() {
   const home = process.env.DSH_HOME || join(homedir(), '.dsh')
   return join(home, 'sessions')
+}
+
+function resolveSessionsRoot(persistence) {
+  if (typeof persistence?.root === 'string' && persistence.root !== '') {
+    return resolve(persistence.root)
+  }
+  return resolve(sessionsRoot())
+}
+
+function resolveSessionDir(root, cwd, sessionId, location) {
+  const encodedId = encodeSegment(sessionId)
+  if (location?.kind === 'jsonl' && typeof location.path === 'string' && location.path !== '') {
+    const fromLocation = resolve(dirname(location.path))
+    if (fromLocation.startsWith(root + sep) && basename(fromLocation) === encodedId) {
+      return fromLocation
+    }
+  }
+  return cwd === undefined
+    ? join(root, '_no-cwd', encodedId)
+    : join(root, projectKey(cwd), encodedId)
 }
 
 /** Yield one macrotask so a pending writer `close()` can finish its drain. */
@@ -126,6 +146,91 @@ export function apply(ctx) {
     return logMissing
   }
 
+  async function clearProjectionCache(sessionId) {
+    const projCache = ctx.get('sessionProjectionCache')
+    const table = projCache?.table
+    if (typeof table?.delete !== 'function') return
+    try {
+      await table.delete(sessionId)
+    } catch (error) {
+      ctx.logger.warn(`session-delete: clearing projection cache for "${sessionId}" failed: ${messageOf(error)}`)
+    }
+  }
+
+  async function clearSessionQueryIndex(sessionId) {
+    const sessionQuery = ctx.get('sessionQuery')
+    if (sessionQuery === undefined) return
+
+    // Evict any unpinned cold observation from the base query engine's LRU cache.
+    const cache = sessionQuery._observations?.cache
+    if (cache instanceof Map) {
+      const cached = cache.get(sessionId)
+      if (cached !== undefined && cached.leases === 0) cache.delete(sessionId)
+    }
+
+    // Purge rows from SQLite FTS5 if the index is open or backed by an existing
+    // durable database file (never open or create SQLite when openAt === 'never').
+    if (
+      typeof sessionQuery._serialized !== 'function' ||
+      typeof sessionQuery._deleteSession !== 'function'
+    ) {
+      return
+    }
+    const openAt = sessionQuery.config?.openAt
+    if (openAt === 'never' && sessionQuery._db === undefined) return
+    let shouldOpen = sessionQuery._db !== undefined
+    if (!shouldOpen && typeof sessionQuery.config?.path === 'string' && sessionQuery.config.path !== ':memory:') {
+      shouldOpen = await stat(sessionQuery.config.path).then(
+        () => true,
+        () => false,
+      )
+    }
+    if (!shouldOpen) return
+
+    try {
+      await sessionQuery._serialized(undefined, async () => {
+        if (sessionQuery._db === undefined && typeof sessionQuery._ensureReady === 'function') {
+          await sessionQuery._ensureReady(undefined)
+        }
+        const db = sessionQuery._db
+        if (db === undefined) return
+        const hadPersisted =
+          db.prepare('SELECT 1 FROM persisted_sessions WHERE id = ?').get(sessionId) !== undefined
+        const hadLive =
+          db.prepare('SELECT 1 FROM temp.live_sessions WHERE id = ?').get(sessionId) !== undefined
+        if (!hadPersisted && !hadLive) return
+        let began = false
+        try {
+          db.exec('BEGIN IMMEDIATE')
+          began = true
+          if (hadPersisted) sessionQuery._deleteSession('persisted', sessionId)
+          if (hadLive) sessionQuery._deleteSession('live', sessionId)
+          if (hadPersisted && typeof sessionQuery._mainGeneration === 'function') {
+            const nextMainGeneration = sessionQuery._mainGeneration() + 1
+            db.prepare('UPDATE search_state SET global_generation = ? WHERE singleton = 1').run(
+              nextMainGeneration,
+            )
+          }
+          db.exec('COMMIT')
+          if (typeof sessionQuery._globalGeneration === 'number') {
+            sessionQuery._globalGeneration += 1
+          }
+        } catch (error) {
+          if (began) {
+            try {
+              db.exec('ROLLBACK')
+            } catch {
+              // Preserve the original failure.
+            }
+          }
+          throw error
+        }
+      })
+    } catch (error) {
+      ctx.logger.warn(`session-delete: clearing search index for "${sessionId}" failed: ${messageOf(error)}`)
+    }
+  }
+
   async function deleteSession(request) {
     let body
     try {
@@ -140,12 +245,10 @@ export function apply(ctx) {
 
     // Header is the only source of `cwd`, and deleting without it would leave
     // the log directory orphaned, so refuse rather than guess.
-    const snapshot = await ctx.sessionPersistence.stat(sessionId)
+    let snapshot = await ctx.sessionPersistence.stat(sessionId)
     if (snapshot === undefined) return Response.json({ error: 'session not found' }, { status: 404 })
     const cwd = snapshot.header.cwd
-
-    const live = ctx.sessions.get(sessionId)
-    const wasLive = live !== undefined
+    const wasLive = ctx.sessions.get(sessionId) !== undefined
 
     // 0. Drain write buffers while the handle is still open. `detachEntered`
     //    below makes the backend call `writer.close()`, which drains
@@ -158,17 +261,38 @@ export function apply(ctx) {
         ctx.logger.warn(`session-delete: flush before deleting "${sessionId}" failed: ${messageOf(error)}`)
       }
     }
+    // A pending (unmaterialized) session gains its on-disk `location` after flush.
+    if (snapshot.location === undefined) {
+      const refreshed = await ctx.sessionPersistence.stat(sessionId).catch(() => undefined)
+      if (refreshed !== undefined) snapshot = refreshed
+    }
 
     // 1. Detach a live session first: this closes its write handle and emits
-    //    `session/disposed`, which the projection cache and search index follow.
+    //    `session/disposed`. Re-read from the store after awaiting `flush()` so
+    //    a concurrent detach cannot make `liveEntryFor()` throw.
+    const live = ctx.sessions.get(sessionId)
     if (live !== undefined) {
-      const entry = ctx.sessions.liveEntryFor(live)
-      if (entry !== undefined) ctx.sessions.detachEntered(entry)
+      try {
+        const entry = ctx.sessions.liveEntryFor(live)
+        if (entry !== undefined) ctx.sessions.detachEntered(entry)
+      } catch (error) {
+        ctx.logger.warn(`session-delete: detaching live session "${sessionId}" failed: ${messageOf(error)}`)
+      }
+    }
+    // Wait for the persistence backend's async `writer.close()` triggered by
+    // `session/disposed` before removing the session directory.
+    if (typeof ctx.sessionPersistence.tracker?.closeCompletion === 'function') {
+      try {
+        await ctx.sessionPersistence.tracker.closeCompletion(sessionId)
+      } catch (error) {
+        ctx.logger.warn(`session-delete: waiting for writer close on "${sessionId}" failed: ${messageOf(error)}`)
+      }
     }
 
     // 2. Unaccount it from the workspace record and the global sets.
     for (const workspace of ctx.workspaceRegistry.list()) {
-      if (!workspace.record.sessionIds.includes(sessionId)) continue
+      const sessionIds = workspace.record?.sessionIds ?? workspace.sessionIds
+      if (!Array.isArray(sessionIds) || !sessionIds.includes(sessionId)) continue
       try {
         await workspace.detachSession(sessionId)
       } catch (error) {
@@ -187,22 +311,27 @@ export function apply(ctx) {
     }
 
     // 3. Remove the stored log directory, bounded to the sessions root.
-    const root = sessionsRoot()
-    const dir = cwd === undefined
-      ? join(root, '_no-cwd', encodeSegment(sessionId))
-      : join(root, projectKey(cwd), encodeSegment(sessionId))
+    const root = resolveSessionsRoot(ctx.sessionPersistence)
+    const dir = resolveSessionDir(root, cwd, sessionId, snapshot.location)
     if (!dir.startsWith(root + sep)) {
       ctx.logger.warn(`session-delete: refused path outside sessions root: ${dir}`)
       return Response.json({ error: 'refused path outside sessions root' }, { status: 400 })
     }
     const logMissing = await removeLogDir(dir)
+    ctx.sessionPersistence.coldLogMemo?.delete?.(sessionId)
 
-    // 4. Rebuild the header index so `sessionKnown`/workspace rows stop
+    // 4. Purge derived caches. `session/disposed` makes `sessionProjectionCache`
+    //    write a final checkpoint (never delete), and cold sessions leave both
+    //    their projection-cache record and any SQLite FTS5 rows behind.
+    await clearProjectionCache(sessionId)
+    await clearSessionQueryIndex(sessionId)
+
+    // 5. Rebuild the header index so `sessionKnown`/workspace rows stop
     //    reporting the id. Deferred and collapsed so a cascade pays for one
     //    rebuild instead of one per session.
     scheduleIndexRebuild()
 
-    // 5. Notify every connected client. A live session already published this
+    // 6. Notify every connected client. A live session already published this
     //    through `session/disposed`, but a cold one has no live entry, and the
     //    removal must still reach other tabs. The client handler is idempotent.
     ctx.emit('api-session/removed', sessionId)

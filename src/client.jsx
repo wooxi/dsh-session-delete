@@ -77,6 +77,15 @@ function workspaceIdFor(ctx, sessionId) {
     ?.workspaceId
 }
 
+function clearMainView(ctx) {
+  const uiWorkspace = ctx.get('uiWorkspace')
+  if (typeof uiWorkspace?.clearMain === 'function') {
+    uiWorkspace.clearMain()
+  } else {
+    ctx.get('layout')?.selectPanel?.(null)
+  }
+}
+
 function DeleteSessionMenuItem({ sessionId, displayTitle, useMenuOpenState }) {
   const [, setMenuOpen] = useMenuOpenState()
   const title =
@@ -132,9 +141,9 @@ function DeleteSessionDialog({ ctx, request }) {
           // `clearMain` empties the workspace selection, which leaves the hero
           // composer asking for a folder. Reopening the workspace keeps the
           // "What's up next" state and the folder chip.
-          await uiWorkspace.openWorkspace(workspaceId).catch(() => uiWorkspace?.clearMain?.())
-        } else if (typeof uiWorkspace?.clearMain === 'function') {
-          uiWorkspace.clearMain()
+          await uiWorkspace.openWorkspace(workspaceId).catch(() => clearMainView(ctx))
+        } else {
+          clearMainView(ctx)
         }
       }
     } catch (cause) {
@@ -229,7 +238,7 @@ function DeleteWorkspaceDialog({ ctx, request }) {
       if (current !== undefined && sessionIds.includes(current)) {
         // Clear the main view before its session disappears; otherwise the
         // removal event leaves a "Session unavailable" panel behind.
-        ctx.get('uiWorkspace')?.clearMain?.()
+        clearMainView(ctx)
       }
       for (const sessionId of sessionIds) {
         const response = await fetch(ROUTE, {
@@ -531,6 +540,10 @@ export function apply(ctx) {
   const workspaces = ctx.get('workspaces')
   if (workspaces !== undefined && typeof workspaces.delete === 'function') {
     const originalDelete = workspaces.delete.bind(workspaces)
+    const hadOwnDelete = Object.prototype.hasOwnProperty.call(workspaces, 'delete')
+    const previousOwnDesc = hadOwnDelete
+      ? Object.getOwnPropertyDescriptor(workspaces, 'delete')
+      : undefined
     const wrappedDelete = (workspaceId) => {
       const workspace = workspaceById(ctx, workspaceId)
       const sessionIds = workspace?.sessionIds ?? []
@@ -551,7 +564,17 @@ export function apply(ctx) {
       workspaces.delete = wrappedDelete
       ctx.effect(
         () => () => {
-          if (workspaces.delete === wrappedDelete) workspaces.delete = originalDelete
+          // Reading `workspaces.delete` through a Cordis Service proxy returns
+          // a fresh shadow-method Proxy each time, so compare against the own
+          // property descriptor rather than `workspaces.delete === wrappedDelete`.
+          if (Object.getOwnPropertyDescriptor(workspaces, 'delete')?.value !== wrappedDelete) {
+            return
+          }
+          if (previousOwnDesc !== undefined) {
+            Object.defineProperty(workspaces, 'delete', previousOwnDesc)
+          } else {
+            delete workspaces.delete
+          }
         },
         'session-delete: workspace cascade',
       )

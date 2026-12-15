@@ -84,6 +84,14 @@ function workspaceIdFor(ctx, sessionId) {
   const snapshot = ctx.get("workspaces")?.list?.getSnapshot?.();
   return snapshot?.items?.find((workspace) => workspace.sessionIds.includes(sessionId))?.workspaceId;
 }
+function clearMainView(ctx) {
+  const uiWorkspace = ctx.get("uiWorkspace");
+  if (typeof uiWorkspace?.clearMain === "function") {
+    uiWorkspace.clearMain();
+  } else {
+    ctx.get("layout")?.selectPanel?.(null);
+  }
+}
 function DeleteSessionMenuItem({ sessionId, displayTitle, useMenuOpenState }) {
   const [, setMenuOpen] = useMenuOpenState();
   const title = typeof displayTitle === "string" && displayTitle.trim() !== "" ? displayTitle : sessionId;
@@ -126,9 +134,9 @@ function DeleteSessionDialog({ ctx, request }) {
         const uiWorkspace = ctx.get("uiWorkspace");
         const reopen = workspaceId !== void 0 && typeof uiWorkspace?.openWorkspace === "function";
         if (reopen) {
-          await uiWorkspace.openWorkspace(workspaceId).catch(() => uiWorkspace?.clearMain?.());
-        } else if (typeof uiWorkspace?.clearMain === "function") {
-          uiWorkspace.clearMain();
+          await uiWorkspace.openWorkspace(workspaceId).catch(() => clearMainView(ctx));
+        } else {
+          clearMainView(ctx);
         }
       }
     } catch (cause) {
@@ -198,7 +206,7 @@ function DeleteWorkspaceDialog({ ctx, request }) {
     setRemaining(sessionIds.length);
     try {
       if (current !== void 0 && sessionIds.includes(current)) {
-        ctx.get("uiWorkspace")?.clearMain?.();
+        clearMainView(ctx);
       }
       for (const sessionId of sessionIds) {
         const response = await fetch(ROUTE, {
@@ -477,6 +485,8 @@ function apply(ctx) {
   const workspaces = ctx.get("workspaces");
   if (workspaces !== void 0 && typeof workspaces.delete === "function") {
     const originalDelete = workspaces.delete.bind(workspaces);
+    const hadOwnDelete = Object.prototype.hasOwnProperty.call(workspaces, "delete");
+    const previousOwnDesc = hadOwnDelete ? Object.getOwnPropertyDescriptor(workspaces, "delete") : void 0;
     const wrappedDelete = (workspaceId) => {
       const workspace = workspaceById(ctx, workspaceId);
       const sessionIds = workspace?.sessionIds ?? [];
@@ -497,7 +507,14 @@ function apply(ctx) {
       workspaces.delete = wrappedDelete;
       ctx.effect(
         () => () => {
-          if (workspaces.delete === wrappedDelete) workspaces.delete = originalDelete;
+          if (Object.getOwnPropertyDescriptor(workspaces, "delete")?.value !== wrappedDelete) {
+            return;
+          }
+          if (previousOwnDesc !== void 0) {
+            Object.defineProperty(workspaces, "delete", previousOwnDesc);
+          } else {
+            delete workspaces.delete;
+          }
         },
         "session-delete: workspace cascade"
       );
